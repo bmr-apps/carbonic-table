@@ -11,6 +11,7 @@
 //   POST  /me            {name, kind}   내 회원 정보 등록·수정 (로그인 필요, 첫 회원은 관리자)
 //   POST  /activities    {mission_id, done_on} 또는 {items:[{mission_id, count, image_url?}…], done_on, image_url?}   실천 등록
 //                        (여러 건·같은 미션 여러 번 가능. 사진은 항목별로 줄 수 있고, 한 장은 한 행에만 붙는다)
+//                        진행 중(active) 시즌에만 적립된다 — 끝난 뒤에는 409 season_closed 로 막는다
 //   DEL   /activities/:id               내 실천 기록 지우기 (관리자는 남의 것도)
 //   POST  /activities/:id/reactions {emoji}      이모지 반응 켜기/끄기
 //   POST  /activities/:id/comments {body}        댓글 쓰기
@@ -21,7 +22,7 @@
 //   POST  /seasons      {name, note?}   새 시즌 만들기 (관리자, 계획 상태)
 //   POST  /seasons/:id/earth {carbon_per_hour?, carbon_capacity?, reset?}   지구(탄소) 설정·기준 시각 리셋 (관리자)
 //   POST  /seasons/:id/activate         활성 시즌으로 전환 (관리자)
-//   POST  /seasons/:id/end              시즌 종료 (관리자)
+//   POST  /seasons/:id/end              시즌 종료 (관리자) — 이후 그 시즌에는 탄소가 쌓이지 않는다 (지구 탄소도 종료 시각에서 멈춤)
 //   POST  /missions     {name, air}     미션 추가 (관리자, 맨 뒤에 붙는다)
 //   POST  /missions/reorder {id, direction:'up'|'down'}   미션 순서 한 칸 올리기·내리기 (관리자, sort 를 1…n 으로 다시 매김)
 //   PATCH /missions/:id {name?, air?, active?}   미션 고치기·숨기기 (관리자)
@@ -78,7 +79,8 @@ const json = (req: Request, status: number, body: unknown) =>
 
 class HttpError extends Error {
   status: number;
-  constructor(status: number, message: string) { super(message); this.status = status; }
+  code?: string;
+  constructor(status: number, message: string, code?: string) { super(message); this.status = status; this.code = code; }
 }
 
 const route = (req: Request) => {
@@ -212,11 +214,18 @@ async function dropImageIfUnused(tx: Sql, imagePath: string): Promise<void> {
  * 온난화 지수 = 순탄소 / carbon_capacity (0 = 안정, 1 = 임계점을 넘어선 지구)
  * 이야기용 지구 온도 상승 = 온난화 지수 × 3.0°C (실제 기후 수치가 아니라 화면용 눈금)
  */
-function earthOf(carbonPerHour: unknown, capacity: unknown, startedAt: unknown, air: number, nowMs = Date.now()) {
+function earthOf(
+  carbonPerHour: unknown, capacity: unknown, startedAt: unknown, air: number,
+  nowMs = Date.now(), stopAt: number | null = null,
+) {
   const cph = Math.max(0, Number(carbonPerHour ?? 1) || 0);
   const cap = Math.max(0.1, Number(capacity ?? 24) || 24);
   const started = startedAt ? Date.parse(String(startedAt)) : nowMs;
-  const elapsed = Math.max(0, Math.floor((nowMs - (Number.isFinite(started) ? started : nowMs)) / 1000));
+  const startMs = Number.isFinite(started) ? started : nowMs;
+  // 끝난 시즌은 종료 시각에서 시계를 멈춘다 — 그 뒤로는 탄소가 한 개도 더 쌓이지 않는다
+  const frozen = stopAt != null && Number.isFinite(stopAt);
+  const until = frozen ? Math.max(startMs, Math.min(nowMs, stopAt as number)) : nowMs;
+  const elapsed = Math.max(0, Math.floor((until - startMs) / 1000));
   const hours = Math.floor(elapsed / 3600);
   const emitted = Math.round(hours * cph * 10) / 10;
   const net = Math.round((emitted - air) * 10) / 10;
@@ -230,7 +239,9 @@ function earthOf(carbonPerHour: unknown, capacity: unknown, startedAt: unknown, 
     carbon_capacity: cap,
     earth_started_at: startedAt == null ? null : (startedAt instanceof Date ? startedAt.toISOString() : String(startedAt)),
     elapsed_seconds: elapsed,
-    next_carbon_in: 3600 - (elapsed % 3600),
+    next_carbon_in: frozen ? 0 : 3600 - (elapsed % 3600),
+    frozen,
+    stopped_at: frozen ? new Date(stopAt as number).toISOString() : null,
     emitted,
     air,
     net,
@@ -340,6 +351,28 @@ async function listSeasons(sql: Sql): Promise<SeasonRow[]> {
 /** 지금 시즌 — 활성 시즌이 없으면 가장 최근 시즌 (앱이 멈추지 않게) */
 function currentOf(seasons: SeasonRow[]): SeasonRow | null {
   return seasons.find((s) => s.status === 'active') ?? seasons[seasons.length - 1] ?? null;
+}
+/**
+ * 지구 탄소 시계를 멈출 시각(ms). 끝난 시즌만 값을 돌려주고(진행 중·예정은 null),
+ * 종료 시각이 비어 있는 예전 시즌은 '지금'에서 멈춘다 (그 뒤로 자라지 않게).
+ */
+function seasonStopAt(s: { status: string; ended_at: unknown }, nowMs = Date.now()): number | null {
+  if (s.status !== 'ended') return null;
+  const t = s.ended_at ? Date.parse(String(s.ended_at)) : NaN;
+  return Number.isFinite(t) ? Math.min(t, nowMs) : nowMs;
+}
+/**
+ * 탄소(공기)를 받는 시즌 — 진행 중(active)인 시즌 하나뿐이다.
+ * 시즌이 끝난 뒤에는 실천·물품 등록·입찰 어느 길로도 적립되지 않는다 (409 season_closed).
+ */
+async function openSeason(sql: Sql): Promise<SeasonRow> {
+  const list = await listSeasons(sql);
+  const live = list.find((s) => s.status === 'active');
+  if (live) return live;
+  const last = list[list.length - 1];
+  throw new HttpError(409, last
+    ? `‘${last.name}’ 시즌이 끝나 지금은 탄소가 더 쌓이지 않아요. 관리자가 새 시즌을 시작하면 다시 적립할 수 있어요.`
+    : '아직 시즌이 없어요. 관리자가 시즌을 만들면 바로 쓸 수 있어요.', 'season_closed');
 }
 
 // ---------- 화면 한 벌 ----------
@@ -517,7 +550,9 @@ async function buildState(sql: Sql, req: Request) {
       })),
     };
   };
-  const earth = season ? earthOf(season.carbon_per_hour, season.carbon_capacity, season.earth_started_at, season.air) : null;
+  const earth = season
+    ? earthOf(season.carbon_per_hour, season.carbon_capacity, season.earth_started_at, season.air, Date.now(), seasonStopAt(season))
+    : null;
   const mine = member ? {
     count: Number(mySummary.reduce((n, m) => n + Number(m.n ?? 0), 0)),
     air: Number(mySummary.reduce((n, m) => n + Number(m.air ?? 0), 0)),
@@ -741,13 +776,6 @@ Deno.serve(async (req) => {
     const requireAdmin = () => {
       if (!isAdmin) throw new HttpError(403, '관리자만 할 수 있어요. (허브 관리자·교직원, 또는 이 앱의 관리자)');
     };
-    const seasons = () => listSeasons(db);
-    const currentSeasonId = async () => {
-      const list = await seasons();
-      const cur = currentOf(list);
-      if (!cur) throw new HttpError(409, '시즌이 아직 없어요. 관리자가 시즌을 만들면 바로 쓸 수 있어요.');
-      return cur.id;
-    };
 
     // 사진 올리기 — 브라우저가 가로 1200px 이하로 줄여 보낸 그림(data URL)을 그대로 담는다
     if (path === '/images' && req.method === 'POST') {
@@ -840,13 +868,19 @@ Deno.serve(async (req) => {
       const totalRows = picks.reduce((n, p) => n + p.count, 0);
       if (totalRows > 60) return json(req, 400, { error: '한 번에 60건까지만 등록할 수 있어요.' });
 
-      const seasonId = await currentSeasonId();
+      // 진행 중인 시즌에만 적립 — 끝난 시즌을 보는 중이거나 시즌이 모두 끝났으면 여기서 멈춘다
+      const seasonId = (await openSeason(db)).id;
       const created: Row[] = [];
 
       const result = await db.begin(async (tx) => {
         // 같은 사람의 잔액을 건드리는 일은 회원 줄을 잠가 순서대로 처리한다
         const [m] = await tx`select user_id from carbonic_table.members where user_id = ${user!.id} for update` as unknown as Row[];
         if (!m) throw new HttpError(400, '먼저 이름과 구분을 등록해 주세요.');
+        // 시즌 줄을 잠가 두고 상태를 다시 본다 — 적립 도중에 관리자가 시즌을 끝내면 기록하지 않는다
+        const [open] = await tx`select status from carbonic_table.seasons where id = ${seasonId} for share` as unknown as Row[];
+        if (String(open?.status ?? '') !== 'active') {
+          throw new HttpError(409, '이 시즌이 방금 끝나서 공기가 쌓이지 않았어요. 새 시즌이 시작되면 다시 기록해 주세요.', 'season_closed');
+        }
         // 사진은 한 장이 여러 행에 중복으로 박히지 않게 붙인다
         //   · 항목별 사진 → 그 항목이 만든 첫 번째 행에만
         //   · 루트(대표) 사진 → 전체에서 첫 번째 행 한 곳에만
@@ -1055,8 +1089,16 @@ Deno.serve(async (req) => {
       requireAdmin();
       const id = idOf(parts[1]);
       const body = await readJson(req);
-      const [s] = await db`select id, name from carbonic_table.seasons where id = ${id}` as unknown as Row[];
+      const [s] = await db`select id, name, status from carbonic_table.seasons where id = ${id}` as unknown as Row[];
       if (!s) return json(req, 404, { error: '그 시즌을 찾지 못했어요.' });
+      // 끝난 시즌의 탄소 시계는 멈춰 있다 — 시간당 탄소·기준 시각을 바꾸면 지구에 쌓인 탄소가 소급해 달라진다.
+      // (숫자를 바로잡아야 하면 그 시즌을 다시 활성으로 바꿔 고친 뒤 끝내면 된다. 임계점(capacity)은 눈금만 바꾸므로 그대로 허용)
+      if (String(s.status) === 'ended' && (body.carbon_per_hour !== undefined || body.reset === true || body.earth_started_at !== undefined)) {
+        return json(req, 409, {
+          error: '이미 끝난 시즌의 탄소 시계는 바꿀 수 없어요. 지구에 쌓인 탄소가 소급해서 달라지기 때문이에요.',
+          code: 'season_closed',
+        });
+      }
       const patch: string[] = [];
       const values: unknown[] = [];
       if (body.carbon_per_hour !== undefined) {
@@ -1237,7 +1279,8 @@ Deno.serve(async (req) => {
       if (title.length < 1) return json(req, 400, { error: '물품 이름을 적어 주세요.' });
       if (startPrice == null) return json(req, 400, { error: '시작가를 1공기 이상으로 적어 주세요.' });
       if (minStep == null) return json(req, 400, { error: '최소 입찰 단위를 1공기 이상으로 적어 주세요.' });
-      const seasonId = await currentSeasonId();
+      // 물품은 진행 중인 시즌에만 올린다 (끝난 시즌에 새 물품·경매가 붙지 않게)
+      const seasonId = (await openSeason(db)).id;
       const [row] = await db`
         insert into carbonic_table.auctions
           (title, description, start_price, min_step, status, season_id, seller_id, seller_name, created_by, created_by_name, image_url)
@@ -1297,7 +1340,8 @@ Deno.serve(async (req) => {
     if (parts[0] === 'auctions' && parts[1] && parts[2] === 'start' && req.method === 'POST') {
       requireAdmin();
       const auctionId = idOf(parts[1]);
-      const seasonId = await currentSeasonId();
+      // 진행 중인 시즌이 없으면 카본 옥션을 열 수 없다 (끝난 시즌에 입찰이 쌓이지 않게)
+      const seasonId = (await openSeason(db)).id;
       const out = await db.begin(async (tx) => {
         const [a] = await tx`select id, status, title from carbonic_table.auctions where id = ${auctionId} for update` as unknown as Row[];
         if (!a) throw new HttpError(404, '그 카본 옥션을 찾지 못했어요.');
@@ -1332,6 +1376,11 @@ Deno.serve(async (req) => {
         }
         if (a.seller_id != null && String(a.seller_id) === user!.id) {
           throw new HttpError(409, '내가 올린 물품에는 입찰할 수 없어요.');
+        }
+        // 이 카본 옥션이 걸린 시즌이 진행 중일 때만 입찰 — 끝난 시즌의 공기는 더 묶이지 않는다
+        const [sn] = await tx`select status, name from carbonic_table.seasons where id = ${Number(a.season_id ?? 0)} for share` as unknown as Row[];
+        if (String(sn?.status ?? '') !== 'active') {
+          throw new HttpError(409, `‘${String(sn?.name ?? '지난')}’ 시즌이 끝나서 입찰할 수 없어요. 관리자가 새 시즌을 시작하면 다시 열 수 있어요.`, 'season_closed');
         }
 
         // ② 이 회원 줄을 잠근다 → 여러 카본 옥션에 동시에 입찰해도 사용 가능 공기를 넘지 않는다
@@ -1495,7 +1544,7 @@ Deno.serve(async (req) => {
 
     return json(req, 404, { error: '없는 경로입니다.' });
   } catch (e) {
-    if (e instanceof HttpError) return json(req, e.status, { error: e.message });
+    if (e instanceof HttpError) return json(req, e.status, { error: e.message, ...(e.code ? { code: e.code } : {}) });
     const err = e as { code?: string; message?: string };
     console.error(FN, err?.code ?? '', err?.message ?? String(e));
     return json(req, 500, { error: '서버 오류가 났습니다. 잠시 뒤 다시 시도해 주세요.', code: err?.code });

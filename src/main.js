@@ -84,7 +84,12 @@ function liveEarth() {
   const air = Number(s?.air ?? base.air ?? 0);
   const cph = Math.max(0, Number(base.carbon_per_hour ?? 1));
   const cap = Math.max(0.1, Number(base.carbon_capacity ?? 24));
-  const elapsed = Number.isFinite(started) ? Math.max(0, Math.floor((Date.now() + serverOffset - started) / 1000)) : 0;
+  // 끝난 시즌은 서버가 준 종료 시각에서 탄소 시계를 멈춘다 (그 뒤로 한 개도 더 쌓이지 않게)
+  const stop = base.frozen ? Date.parse(String(base.stopped_at || s?.ended_at || '')) : NaN;
+  const frozen = Number.isFinite(stop);
+  const nowMs = Date.now() + serverOffset;
+  const until = frozen ? Math.min(nowMs, stop) : nowMs;
+  const elapsed = Number.isFinite(started) ? Math.max(0, Math.floor((until - started) / 1000)) : 0;
   const hours = Math.floor(elapsed / 3600);
   const emitted = Math.round(hours * cph * 10) / 10;
   const net = Math.round((emitted - air) * 10) / 10;
@@ -92,7 +97,8 @@ function liveEarth() {
   const warming = Math.max(0, Math.min(1, net / denom));
   return {
     carbon_per_hour: cph, carbon_capacity: cap, earth_started_at: base.earth_started_at,
-    elapsed_seconds: elapsed, next_carbon_in: 3600 - (elapsed % 3600),
+    elapsed_seconds: elapsed, next_carbon_in: frozen ? 0 : 3600 - (elapsed % 3600),
+    frozen, stopped_at: frozen ? new Date(stop).toISOString() : null,
     emitted, air, net, warming, state: earthState(warming),
   };
 }
@@ -143,6 +149,9 @@ const d = () => state.data || emptyData();
 const meOf = () => d().me;
 const seasonOf = () => d().season;
 const isAdmin = () => Boolean(d().me?.is_admin);
+// 시즌이 끝나면 탄소(공기)는 더 쌓이지 않는다 — 진행 중(active) 시즌에서만 적립 UI 를 연다.
+const seasonOpen = () => seasonOf()?.status === 'active';
+const liveSeason = () => (d().seasons || []).find((s) => s.status === 'active') || null;
 
 // ---------- 알림 · 확인 ----------
 let toastTimer = 0;
@@ -280,7 +289,7 @@ function renderSeasonStrip() {
   const meta = $('#season-meta');
   if (meta) meta.textContent = cur ? `${nf(cur.air)}공기 · 실천 ${nf(cur.count)}건 · ${nf(cur.people)}명 참여` : '';
   const live = $('#season-live');
-  if (live) live.hidden = !cur || cur.status === 'active' || cur.is_current === true;
+  if (live) live.hidden = !cur || cur.status === 'active';
   el.dataset.state = cur ? cur.status : '';
 }
 
@@ -359,7 +368,8 @@ function homeView() {
         <p>작은 실천 하나가 공기 한 줌이 됩니다. 별무리 사람들이 함께 모은 공기를 한눈에 보고, 모은 공기로 카본 옥션에서 물건을 나눠요.</p>
         <div class="hero-season">
           <span class="season-chip">${icon('leaf', 'ico sm')} ${esc(season?.name || '시즌 준비 중')}</span>
-          ${season && season.status !== 'active' ? '<span class="season-chip off">지난 시즌을 보는 중</span>' : ''}
+          ${season && season.status === 'ended' ? '<span class="season-chip off">시즌 종료 · 탄소 적립 멈춤</span>'
+            : season && season.status === 'planned' ? '<span class="season-chip off">아직 시작 전</span>' : ''}
         </div>
         <div class="hero-actions">
           <button type="button" class="btn primary" data-action="go" data-view="practices">＋ 실천 등록하기</button>
@@ -378,7 +388,7 @@ function homeView() {
       ${earthCardHtml()}
       <aside class="earth-side">
         <h2 id="earth-title">${icon('globe', 'ico lg')} 지구는 지금</h2>
-        <p>한 시간마다 탄소 <b>${nf(season?.earth?.carbon_per_hour ?? 1)}개</b>씩 쌓여 지구 기온이 올라가요. 우리가 모은 <b>공기 1개</b>가 탄소 1개를 상쇄해 지구 온도를 낮춰 줘요.</p>
+        <p>한 시간마다 탄소 <b>${nf(season?.earth?.carbon_per_hour ?? 1)}개</b>씩 쌓여 지구 기온이 올라가요. 우리가 모은 <b>공기 1개</b>가 탄소 1개를 상쇄해 지구 온도를 낮춰 줘요. 시즌이 끝나면 그 시각에서 탄소가 멈춰요.</p>
         <p>탄소가 쌓일수록 대륙에는 <b>발전소 → 가축 → 자동차 → 쓰레기</b>가, 하늘과 바다에는 <b>산불·폭염·가뭄·폭설·홍수·태풍</b>과 <b>바다 생물 집단 폐사</b>가 늘어나요.</p>
         <ul class="earth-steps">
           ${Object.entries(EARTH_STATES).map(([k, v]) => `<li class="s-${k}"><span></span>${esc(v.label)} — ${esc(v.note)}</li>`).join('')}
@@ -451,6 +461,7 @@ function earthCardHtml() {
   const netTxt = e.net > 0 ? `+${nf(e.net)}` : e.net < 0 ? `−${nf(Math.abs(e.net))}` : '0';
   const nextMin = Math.max(0, Math.ceil(e.next_carbon_in / 60));
   const pct = Math.round(p * 100);
+  const endDay = e.stopped_at ? fmtDay(String(e.stopped_at).slice(0, 10)) : '';
   return `<article class="earth-card ${e.state}" id="earth-card">
     <div class="earth-figure">
       ${earthSvg(p)}
@@ -463,6 +474,7 @@ function earthCardHtml() {
       <div class="earth-head">
         <span class="eyebrow">🌍 이번 시즌 지구</span>
         <b>${esc(seasonOf()?.name || '')}</b>
+        ${e.frozen ? '<span class="badge closed">시즌 종료 · 탄소 멈춤</span>' : ''}
         <span class="earth-pct">온난화 지수 ${pct}%</span>
         <span class="earth-temp ${e.state}">지구 온도 ${temp}</span>
       </div>
@@ -473,11 +485,15 @@ function earthCardHtml() {
       </div>
       <div class="bar earth-bar" role="img" aria-label="지구 온난화 지수 ${pct}%"><i class="${wcls(pct)}"></i></div>
       <p class="earth-note">${e.net > 0
-        ? `탄소 <b>${nf(e.net)}개</b>가 지구 온도를 <b>${temp}</b>까지 올렸어요. 공기를 <b>${nf(e.net)}개</b> 더 모으면 다시 시원해져요.`
+        ? (e.frozen
+          ? `시즌이 끝나 탄소는 <b>${nf(e.emitted)}개</b>에서 멈췄어요. 마지막 지구 온도는 <b>${temp}</b>예요.`
+          : `탄소 <b>${nf(e.net)}개</b>가 지구 온도를 <b>${temp}</b>까지 올렸어요. 공기를 <b>${nf(e.net)}개</b> 더 모으면 다시 시원해져요.`)
         : `모은 공기가 탄소보다 <b>${nf(Math.abs(e.net))}개</b> 많아 지구가 서서히 식고 있어요.`}</p>
       <div class="earth-foot">
         <span>1시간마다 탄소 <b>${nf(e.carbon_per_hour)}개</b></span>
-        <span>다음 탄소까지 <b>${nextMin}분</b></span>
+        ${e.frozen
+          ? `<span>${endDay ? `${esc(endDay)}에 ` : ''}탄소 시계 <b>멈춤</b></span>`
+          : `<span>다음 탄소까지 <b>${nextMin}분</b></span>`}
         <span class="earth-foot-wide">임계점에 이르는 순탄소 ${nf(e.carbon_capacity)}개</span>
       </div>
     </div>
@@ -513,7 +529,9 @@ function ledgerCard(me) {
       <span class="grow-txt">지구에 보탠 공기 <b>${nf(me.earned)}개</b> · 실천 ${nf(me.acts)}회</span>
       <span class="badge green">${me.rank ? `${nf(me.rank)}위 (${nf(d().members.length)}명)` : ''}</span>
     </div>
-    <p class="ledger-note">지금 <b>${nf(me.available)}공기</b>로 입찰할 수 있어요.</p>
+    <p class="ledger-note">${seasonOpen()
+      ? `지금 <b>${nf(me.available)}공기</b>로 입찰할 수 있어요.`
+      : '시즌이 끝나 남은 공기는 그대로 보관돼요. 다음 시즌에 새로 적립해요.'}</p>
     <div class="form-actions mt10">
       <button type="button" class="btn primary" data-action="go" data-view="practices">＋ 실천 등록</button>
       <button type="button" class="btn ghost" data-action="go" data-view="ranking">랭킹 보기</button>
@@ -666,6 +684,25 @@ function practicesView() {
   }
 
   const season = seasonOf();
+  // 시즌이 끝나면(또는 아직 시작 전이면) 실천을 받지 않는다 — 폼을 열지 않고 안내만 보여 준다
+  if (!seasonOpen()) {
+    const opening = liveSeason();
+    const title = season?.status === 'planned'
+      ? `${season?.name || '이번'} 시즌은 아직 시작 전이에요`
+      : `${season?.name || '이번'} 시즌이 끝났어요`;
+    return `<div class="wrap"><section class="card gate">
+      <span class="eyebrow">실천 등록</span>
+      <h1>${esc(title)}</h1>
+      <p>시즌이 끝나면 미션을 실천해도 <b>공기가 쌓이지 않아요</b>. 지금까지 모은 공기와 실천 기록은 그대로 남아 있어요.</p>
+      <p class="hint">${season?.ended_at ? `${fmtDay(String(season.ended_at).slice(0, 10))}에 끝났어요. ` : ''}${opening
+        ? `지금은 ‘${esc(opening.name)}’ 시즌이 진행 중이에요.`
+        : '관리자가 새 시즌을 시작하면 다시 적립할 수 있어요.'}</p>
+      <div class="form-actions">
+        ${opening ? `<button type="button" class="btn primary" data-action="season-view" data-id="${opening.id}">‘${esc(opening.name)}’ 시즌으로 가기</button>` : ''}
+        <button type="button" class="btn ghost" data-action="go" data-view="home">현황 보기</button>
+      </div>
+    </section></div>`;
+  }
   const mine = d().mine || { count: 0, air: 0, activities: [] };
   const cart = cartItems();
   const air = cart.reduce((n, c) => n + c.mission.air * c.count, 0);
@@ -1139,8 +1176,9 @@ function auctionsView() {
   const waiting = data.auctions.filter((a) => a.status === 'waiting');
   const closed = data.auctions.filter((a) => a.status === 'closed');
   const canceled = data.auctions.filter((a) => a.status === 'canceled');
-  const canSell = Boolean(me?.registered);
-  const showForm = state.lotForm !== null;
+  // 물품 등록·입찰은 진행 중인 시즌에만 — 끝난 시즌에서는 지난 결과만 본다
+  const canSell = Boolean(me?.registered) && seasonOpen();
+  const showForm = state.lotForm !== null && seasonOpen();
 
   return `<div class="wrap">
     <div class="section-head">
@@ -1154,7 +1192,9 @@ function auctionsView() {
         ${canSell ? `<button type="button" class="btn sm primary" data-action="new-lot">${showForm ? '등록 닫기' : '＋ 물품 등록'}</button>` : ''}
       </div>
     </div>
-    ${!canSell ? `<div class="card gate slim">
+    ${!seasonOpen() ? `<div class="card gate slim">
+      <p><b>${esc(season?.name || '이번')} 시즌이 끝나</b> 새 물품 등록과 입찰이 멈췄어요. 지난 결과는 그대로 볼 수 있어요.${liveSeason() ? ` 지금은 ‘${esc(liveSeason().name)}’ 시즌이 진행 중이에요.` : ''}</p>
+    </div>` : !canSell ? `<div class="card gate slim">
       <p>물품을 등록하려면 로그인하고 이름·구분을 먼저 등록해 주세요.</p>
       <div class="form-actions">
         ${state.user ? '<button type="button" class="btn primary" data-action="open-profile">회원 정보 등록</button>' : '<button type="button" class="btn google" data-action="login"><span class="g" aria-hidden="true">G</span> 구글 로그인</button>'}
@@ -1230,7 +1270,9 @@ function auctionCard(a) {
 
   let bidArea = '';
   if (open) {
-    if (isSeller) {
+    if (!seasonOpen()) {
+      bidArea = `<p class="hint">시즌이 끝나 입찰이 멈췄어요.${liveSeason() ? ' 진행 중인 시즌에서 새로 열립니다.' : ''}</p>`;
+    } else if (isSeller) {
       bidArea = `<p class="hint">내가 올린 물품이라 입찰할 수 없어요.</p>`;
     } else if (!state.user) {
       bidArea = `<button type="button" class="btn wide ghost" data-action="login"><span class="g" aria-hidden="true">G</span> 로그인하고 입찰하기</button>`;
@@ -1258,7 +1300,7 @@ function auctionCard(a) {
     : '';
 
   const adminActions = [];
-  if (admin && waiting) adminActions.push(`<button type="button" class="btn tiny primary" data-action="start-auction" data-id="${esc(a.id)}">카본 옥션 시작</button>`);
+  if (admin && waiting && seasonOpen()) adminActions.push(`<button type="button" class="btn tiny primary" data-action="start-auction" data-id="${esc(a.id)}">카본 옥션 시작</button>`);
   if (admin && open) adminActions.push(`<button type="button" class="btn tiny" data-action="close-auction" data-id="${esc(a.id)}">마감하기</button>`);
   if (admin && (open || waiting)) adminActions.push(`<button type="button" class="btn tiny danger" data-action="cancel-auction" data-id="${esc(a.id)}">취소하기</button>`);
   if (admin && (a.status === 'closed' || a.status === 'canceled')) adminActions.push(`<button type="button" class="btn tiny ghost" data-action="delete-auction" data-id="${esc(a.id)}">목록에서 지우기</button>`);
@@ -1365,21 +1407,25 @@ function adminSeasons() {
   const cur = seasonOf();
   const e = cur?.earth || {};
   const wp = Number(e.warming_pct ?? e.pollution_pct ?? 0);   // 서버 함수가 예전 응답을 줄 때만 쓰는 대비값
+  // 끝난 시즌의 탄소 시계는 종료 시각에서 멈춰 있다 — 소급해서 숫자가 달라지지 않게 입력을 잠근다
+  const frozen = cur?.status === 'ended';
   return `<section class="card admin-panel" aria-labelledby="admin-season">
     <div class="card-head"><h2 id="admin-season">시즌 관리</h2><span class="badge soft">${nf(list.length)}개</span></div>
     ${cur ? `<div class="earth-admin">
-      <h3 class="sub-title">🌍 지구 설정 — ${esc(cur.name)}</h3>
+      <h3 class="sub-title">🌍 지구 설정 — ${esc(cur.name)}${frozen ? ' <span class="badge closed">시즌 종료 · 탄소 멈춤</span>' : ''}</h3>
       <form class="form-grid" data-action="earth" data-id="${cur.id}">
         <div class="form-row three">
-          <label class="field"><span>1시간마다 발생하는 탄소</span><input type="number" name="carbon_per_hour" min="0" max="1000" step="0.1" value="${Number(e.carbon_per_hour ?? 1)}" required></label>
-          <label class="field"><span>임계점에 이르는 순탄소 (온난화 100%)</span><input type="number" name="carbon_capacity" min="0.1" max="100000" step="0.1" value="${Number(e.carbon_capacity ?? 24)}" required></label>
-          <div class="form-actions end"><button type="submit" class="btn primary">설정 저장</button></div>
+          <label class="field"><span>1시간마다 발생하는 탄소</span><input type="number" name="carbon_per_hour" min="0" max="1000" step="0.1" value="${Number(e.carbon_per_hour ?? 1)}" required ${frozen ? 'disabled' : ''}></label>
+          <label class="field"><span>임계점에 이르는 순탄소 (온난화 100%)</span><input type="number" name="carbon_capacity" min="0.1" max="100000" step="0.1" value="${Number(e.carbon_capacity ?? 24)}" required ${frozen ? 'disabled' : ''}></label>
+          <div class="form-actions end">${frozen ? '' : '<button type="submit" class="btn primary">설정 저장</button>'}</div>
         </div>
         <div class="form-actions">
-          <button type="button" class="btn ghost" data-action="earth-reset" data-id="${cur.id}">탄소 기준 시각을 지금으로 리셋</button>
+          ${frozen ? '' : `<button type="button" class="btn ghost" data-action="earth-reset" data-id="${cur.id}">탄소 기준 시각을 지금으로 리셋</button>`}
           <span class="hint">지금 탄소 ${nf(e.emitted ?? 0)}개 · 공기 ${nf(e.air ?? 0)}개 · 순탄소 ${nf(e.net ?? 0)}개 (온난화 지수 ${nf(wp)}% · ${tempText(wp / 100)})</span>
         </div>
-        <p class="hint">탄소는 기준 시각부터 <b>한 시간마다</b> 쌓여 지구 기온을 올려요(크론 없이 계산). 리셋하면 그 시각부터 다시 세고, 지구는 그만큼 시원해져요.</p>
+        <p class="hint">${frozen
+          ? `이 시즌은 끝나서 탄소가 <b>종료 시각에서 멈춰</b> 있어요(지금 탄소 ${nf(e.emitted ?? 0)}개). 숫자를 바로잡으려면 이 시즌을 <b>활성으로 전환</b>해 고친 뒤 다시 끝내 주세요.`
+          : '탄소는 기준 시각부터 <b>한 시간마다</b> 쌓여 지구 기온을 올려요(크론 없이 계산). 리셋하면 그 시각부터 다시 세고, 지구는 그만큼 시원해져요. 시즌을 끝내면 그 시각에서 멈춥니다.'}</p>
       </form>
     </div>` : ''}
     <form class="form-grid mb16" data-action="season" id="season-form">
@@ -1414,7 +1460,7 @@ function adminAuctions() {
   return `<section class="card admin-panel" aria-labelledby="admin-auction">
     <div class="card-head"><h2 id="admin-auction">카본 옥션 운영</h2>
       <span class="badge soft">대기 ${nf(waiting.length)} · 진행 ${nf(open.length)}</span></div>
-    <p class="hint mb16">회원이 올린 물품은 대기 상태예요. <b>카본 옥션 시작</b>을 누르면 입찰이 열리고, <b>마감</b>하면 최고 입찰자가 낙찰받아요.</p>
+    <p class="hint mb16">회원이 올린 물품은 대기 상태예요. <b>카본 옥션 시작</b>을 누르면 입찰이 열리고, <b>마감</b>하면 최고 입찰자가 낙찰받아요.${seasonOpen() ? '' : ` <b>${esc(seasonOf()?.name || '이번')} 시즌이 끝나</b> 새 카본 옥션을 열 수 없어요. 진행 중인 시즌에서 열어 주세요.`}</p>
     <h3 class="sub-title">대기 중 (${nf(waiting.length)})</h3>
     ${waiting.length ? `<ul class="admin-list">${waiting.map((a) => `
       <li>
@@ -1423,7 +1469,7 @@ function adminAuctions() {
           <small>올린 사람 ${esc(a.seller_name || '관리자')} · 시작가 ${nf(a.start_price)}공기 · 단위 ${nf(a.min_step)} · ${fmtWhen(a.created_at)}</small>
         </div>
         <div class="row-actions">
-          <button type="button" class="btn tiny primary" data-action="start-auction" data-id="${esc(a.id)}">카본 옥션 시작</button>
+          <button type="button" class="btn tiny primary" data-action="start-auction" data-id="${esc(a.id)}" ${seasonOpen() ? '' : 'disabled'}>카본 옥션 시작</button>
           <button type="button" class="btn tiny ghost" data-action="edit-lot" data-id="${esc(a.id)}">고치기</button>
           <button type="button" class="btn tiny danger" data-action="cancel-auction" data-id="${esc(a.id)}">취소</button>
         </div>
@@ -1785,7 +1831,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'season-activate') {
-    const ok = await askConfirm('이 시즌을 활성 시즌으로 바꿀까요? 지금 시즌은 자동으로 끝나고, 새 실천·카본 옥션은 이 시즌에 쌓여요.');
+    const ok = await askConfirm('이 시즌을 활성 시즌으로 바꿀까요? 지금 시즌은 자동으로 끝나 탄소가 멈추고, 새 실천·카본 옥션은 이 시즌에 쌓여요.');
     if (!ok) return;
     try {
       await withBusy(el, () => api.activateSeason(el.dataset.id));
@@ -1796,7 +1842,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'season-end') {
-    const ok = await askConfirm('이 시즌을 끝낼까요? 기록은 그대로 남고, 이후 실천은 가장 최근 시즌으로 쌓여요.');
+    const ok = await askConfirm('이 시즌을 끝낼까요? 기록은 그대로 남고, 끝난 뒤에는 실천·카본 옥션 어느 쪽으로도 탄소(공기)가 더 쌓이지 않아요. 지구 탄소도 종료 시각에서 멈춰요. 새 시즌을 활성으로 바꾸면 다시 적립할 수 있어요.');
     if (!ok) return;
     try {
       await withBusy(el, () => api.endSeason(el.dataset.id));
@@ -1889,6 +1935,7 @@ document.addEventListener('submit', async (e) => {
   if (action === 'activity') {
     const picks = cartItems();
     if (!picks.length) { toast('먼저 미션을 골라 주세요.', 'err'); return; }
+    if (!seasonOpen()) { toast('시즌이 끝나 공기가 쌓이지 않아요. 새 시즌이 시작되면 다시 기록해 주세요.', 'err'); return; }
     const day = form.querySelector('input[name="day"]')?.value || todayStr();
     state.day = day;
     try {
@@ -1921,6 +1968,7 @@ document.addEventListener('submit', async (e) => {
   }
 
   if (action === 'bid') {
+    if (!seasonOpen()) { toast('시즌이 끝나 입찰할 수 없어요.', 'err'); return; }
     const id = form.dataset.id;
     const amount = Number(form.querySelector('input[name="amount"]')?.value);
     if (!Number.isFinite(amount) || amount < 1) { toast('입찰 공기를 숫자로 적어 주세요.', 'err'); return; }
