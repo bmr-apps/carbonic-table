@@ -371,7 +371,9 @@ async function openSeason(sql: Sql): Promise<SeasonRow> {
   if (live) return live;
   const last = list[list.length - 1];
   throw new HttpError(409, last
-    ? `‘${last.name}’ 시즌이 끝나 지금은 탄소가 더 쌓이지 않아요. 관리자가 새 시즌을 시작하면 다시 적립할 수 있어요.`
+    ? `${last.status === 'planned'
+      ? `‘${last.name}’ 시즌은 아직 시작 전이에요.`
+      : `‘${last.name}’ 시즌이 끝나 지금은 탄소가 더 쌓이지 않아요.`} 관리자가 시즌을 시작하면 다시 적립할 수 있어요.`
     : '아직 시즌이 없어요. 관리자가 시즌을 만들면 바로 쓸 수 있어요.', 'season_closed');
 }
 

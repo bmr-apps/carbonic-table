@@ -693,7 +693,9 @@ function practicesView() {
     return `<div class="wrap"><section class="card gate">
       <span class="eyebrow">실천 등록</span>
       <h1>${esc(title)}</h1>
-      <p>시즌이 끝나면 미션을 실천해도 <b>공기가 쌓이지 않아요</b>. 지금까지 모은 공기와 실천 기록은 그대로 남아 있어요.</p>
+      <p>${season?.status === 'planned'
+        ? '이 시즌은 아직 시작 전이라 실천을 받지 않아요. 시즌이 시작되면 공기가 쌓여요.'
+        : '시즌이 끝나면 미션을 실천해도 <b>공기가 쌓이지 않아요</b>. 지금까지 모은 공기와 실천 기록은 그대로 남아 있어요.'}</p>
       <p class="hint">${season?.ended_at ? `${fmtDay(String(season.ended_at).slice(0, 10))}에 끝났어요. ` : ''}${opening
         ? `지금은 ‘${esc(opening.name)}’ 시즌이 진행 중이에요.`
         : '관리자가 새 시즌을 시작하면 다시 적립할 수 있어요.'}</p>
